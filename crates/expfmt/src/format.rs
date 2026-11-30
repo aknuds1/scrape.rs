@@ -419,9 +419,9 @@ impl AsRef<str> for Format {
 
 /// Standard accepted formats for [`negotiate`], ordered by preference.
 ///
-/// Text 1.0.0 is appended after 0.0.4 so an `Accept` header produced by [`accept_header`] with
-/// [`ScrapeProtocol::PrometheusText1_0_0`] still selects UTF-8 text; 0.0.4 remains the fallback
-/// when no supported version is requested.
+/// Matches the `prometheus/common` v0.74.0 list. Text 1.0.0 is appended after 0.0.4 so an
+/// `Accept` header produced by [`accept_header`] with [`ScrapeProtocol::PrometheusText1_0_0`]
+/// still selects UTF-8 text; 0.0.4 remains the fallback when no supported version is requested.
 pub const DEFAULT_ACCEPTED_FORMATS: &[Format] = &[
     Format::PROTO_DELIM,
     Format::PROTO_TEXT,
@@ -433,8 +433,8 @@ pub const DEFAULT_ACCEPTED_FORMATS: &[Format] = &[
 /// Standard accepted formats including stable OpenMetrics formats for
 /// [`negotiate_including_open_metrics`], ordered by preference.
 ///
-/// Mirrors the `prometheus/common` v0.72.1 list (the version pinned by `tests/go-harness`) with
-/// text 1.0.0 appended after 0.0.4, because scrapers negotiate that format.
+/// Matches the `prometheus/common` v0.74.0 list, which appends text 1.0.0 after 0.0.4 because
+/// scrapers negotiate that format.
 pub const DEFAULT_OPEN_METRICS_ACCEPTED_FORMATS: &[Format] = &[
     Format::OPEN_METRICS_1_0_0,
     Format::OPEN_METRICS_0_0_1,
@@ -445,14 +445,15 @@ pub const DEFAULT_OPEN_METRICS_ACCEPTED_FORMATS: &[Format] = &[
     Format::TEXT_1_0_0,
 ];
 
-/// Extracts the baseline [`Format`] from an HTTP response `Content-Type` header value,
-/// matching `ResponseFormat` in `prometheus/common/expfmt/decode.go` v0.72.1, with the extensions
-/// described here.
+/// Extracts the baseline [`Format`] from an HTTP response `Content-Type` header value, starting
+/// from `ResponseFormat` in `prometheus/common/expfmt/decode.go` v0.72.1.
 ///
-/// Beyond that Go version, this also recognizes `text/plain; version=1.0.0`, which scrapers
-/// negotiate, and carries a valid `escaping=<scheme>` parameter over on formats that negotiate
-/// one. `prometheus/common` `main` additionally recognizes OpenMetrics `2.0.0` and `2.0.0-rc`;
-/// see [`resolve_scrape_format`] for the scraper-side resolution that follows Prometheus.
+/// Beyond that version, this adds the OpenMetrics `0.0.1`/`1.0.0` recognition introduced in
+/// `prometheus/common` v0.73.0. Relative to v0.72.1, it also adds two extensions for
+/// scraper-negotiated formats: it recognizes `text/plain; version=1.0.0`, and it carries a valid
+/// `escaping=<scheme>` parameter over on formats that negotiate one. `prometheus/common` v0.74.0
+/// and `main` recognize both text `1.0.0` and OpenMetrics `2.0.0`/`2.0.0-rc` in `ResponseFormat`;
+/// the OpenMetrics 2.0 formats are intentionally left to [`resolve_scrape_format`].
 #[must_use]
 pub fn response_format(content_type: &str) -> Format {
     let Some((media_type, params)) = parse_media_type(content_type) else {
@@ -475,9 +476,10 @@ pub fn response_format(content_type: &str) -> Format {
         }
         TEXT_TYPE => match params.get(VERSION_KEY).map(Cow::as_ref) {
             None | Some(TEXT_VERSION) => Format::TEXT,
-            // NOTE: `prometheus/common` v0.72.1 predates Prometheus text 1.0.0 and rejects it.
-            // Scrapers negotiate that format (`ScrapeProtocol::PrometheusText1_0_0`), so it is
-            // resolved here instead of falling through to `Format::UNKNOWN`.
+            // NOTE: `prometheus/common` v0.72.1 predates Prometheus text 1.0.0 and rejects it;
+            // v0.74.0 and `main` recognize it. Scrapers negotiate that format
+            // (`ScrapeProtocol::PrometheusText1_0_0`), so it is resolved here instead of falling
+            // through to `Format::UNKNOWN`.
             Some(TEXT_VERSION_1_0_0) => Format::TEXT_1_0_0,
             Some(_) => return Format::UNKNOWN,
         },
@@ -1251,7 +1253,10 @@ fn match_format(ac: &AcceptClause<'_>, f: &Format) -> bool {
 // so scrape negotiation does not depend on them understanding quoted parameters; unifying them on
 // this parser is tracked as a follow-up.
 
-/// Minimal RFC 1521 / `mime.ParseMediaType` parser for `type/subtype; key=val` strings.
+/// Minimal RFC 1521 parser for `type/subtype; key=val` strings.
+///
+/// See `parse_media_type_detailed` for parse reasons and the documented differences from
+/// `mime.ParseMediaType`.
 fn parse_media_type(input: &str) -> Option<(String, HashMap<String, Cow<'_, str>>)> {
     parse_media_type_detailed(input).ok()
 }
@@ -1259,10 +1264,15 @@ fn parse_media_type(input: &str) -> Option<(String, HashMap<String, Cow<'_, str>
 /// [`parse_media_type`] with a parse reason, so scrape errors can say *why* a target
 /// `Content-Type` was rejected, like the `mime.ParseMediaType` error Go joins into its message.
 ///
-/// The grammar follows Go: `type/subtype` followed by `;`-separated `key=value` parameters,
-/// where an unquoted value is an RFC 2045 token and a quoted value follows Go's quoted-string
-/// handling (a backslash escapes only a tspecial; raw CR/LF are rejected). A single trailing `;`
-/// is allowed.
+/// The grammar follows Go's `mime.ParseMediaType` for `type/subtype` headers and parameter
+/// syntax: unquoted values are RFC 2045 tokens, quoted values follow Go's quoted-string handling
+/// (a backslash escapes only a tspecial; raw CR/LF are rejected), and a single trailing `;` is
+/// allowed.
+///
+/// Deliberate differences are documented in `specs/SPEC.md`: duplicate parameter names are
+/// last-wins, only ASCII space/tab are treated as OWS, a `type/subtype` media type is required,
+/// RFC 2231 extended and continuation parameters are not decoded, and the error reasons differ
+/// from Go's text.
 ///
 /// Parameter values borrow from `input` when possible. A quoted value that contains a backslash
 /// escape is returned as `Cow::Owned`, because the unescaped text is not a contiguous slice of
@@ -1398,24 +1408,7 @@ fn is_valid_token(s: &str) -> bool {
 
 /// RFC 2045 token byte: any printable US-ASCII character except `tspecials`.
 fn is_token_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric()
-        || matches!(
-            b,
-            b'!' | b'#'
-                | b'$'
-                | b'%'
-                | b'&'
-                | b'\''
-                | b'*'
-                | b'+'
-                | b'-'
-                | b'.'
-                | b'^'
-                | b'_'
-                | b'`'
-                | b'|'
-                | b'~'
-        )
+    b.is_ascii_graphic() && !is_tspecial(b)
 }
 
 #[cfg(test)]
@@ -1991,6 +1984,21 @@ mod tests {
 
         let (_, params) = parse_media_type_detailed("text/plain; a=b*c").unwrap();
         assert_eq!(params.get("a").map(Cow::as_ref), Some("b*c"));
+
+        let (media_type, params) = parse_media_type_detailed("text/{plain}; a={b}").unwrap();
+        assert_eq!(media_type, "text/{plain}");
+        assert_eq!(params.get("a").map(Cow::as_ref), Some("{b}"));
+
+        let (_, params) = parse_media_type_detailed("text/plain; a{b}=c}d").unwrap();
+        assert_eq!(params.get("a{b}").map(Cow::as_ref), Some("c}d"));
+
+        // Go decodes RFC 2231 extended and continuation parameters into `filename`; this parser
+        // leaves them as separate parameters.
+        let (_, params) =
+            parse_media_type_detailed("text/plain; filename*0=ab; filename*1=cd").unwrap();
+        assert_eq!(params.get("filename*0").map(Cow::as_ref), Some("ab"));
+        assert_eq!(params.get("filename*1").map(Cow::as_ref), Some("cd"));
+        assert!(!params.contains_key("filename"));
     }
 
     #[test]
@@ -2017,6 +2025,7 @@ mod tests {
             ("text/plain; version=", "invalid media parameter value"),
             ("text/plain; =x", "invalid media parameter name"),
             ("text/plain; charset", "invalid media parameter"),
+            ("text", "expected a type/subtype media type"),
             ("/", "invalid media type token"),
             ("   ", "expected a type/subtype media type"),
             (
@@ -2554,6 +2563,16 @@ mod tests {
                 }),
             ),
             Case(
+                "blank content type with OpenMetrics 2.0-rc fallback degrades when gated off",
+                None,
+                Some(ScrapeProtocol::OpenMetricsText2_0_0Rc),
+                false,
+                Ok(Format::OPEN_METRICS_1_0_0),
+                Some(ScrapeFormatWarning::BlankContentType {
+                    fallback: ScrapeProtocol::OpenMetricsText2_0_0Rc,
+                }),
+            ),
+            Case(
                 "protobuf encoding is ignored",
                 Some(
                     "application/vnd.google.protobuf; proto=io.prometheus.client.MetricFamily; encoding=text",
@@ -2653,11 +2672,19 @@ mod tests {
                 None,
             ),
             Case(
-                "quoted charset is unquoted before resolution",
-                Some("application/openmetrics-text; version=1.0.0; charset=\"utf-8\""),
+                "quoted version and escaping are unquoted before resolution",
+                Some("application/openmetrics-text; version=\"2.0.0\"; escaping=\"allow-utf-8\""),
+                None,
+                true,
+                Ok(Format::OPEN_METRICS_2_0_0.with_escaping_scheme(EscapingScheme::AllowUtf8)),
+                None,
+            ),
+            Case(
+                "quoted text version is unquoted before resolution",
+                Some("text/plain; version=\"1.0.0\""),
                 None,
                 false,
-                Ok(Format::OPEN_METRICS_1_0_0),
+                Ok(Format::TEXT_1_0_0),
                 None,
             ),
             Case(
